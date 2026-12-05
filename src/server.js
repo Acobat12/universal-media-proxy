@@ -1,3 +1,4 @@
+import { mediaJobStats } from './core/media-scheduler.js';
 import { createVotGateway } from './vot-gateway.js';
 import { prepareMediaTranslation } from './media-translation.js';
 import http from 'node:http';
@@ -29,7 +30,7 @@ export function createHandler({ secret, publicBaseUrl, allowedHosts = DEFAULT_HO
     const send = (status, data) => { res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(JSON.stringify(data)); };
     try {
       const url = new URL(req.url, base);
-      if (url.pathname === '/health' && req.method === 'GET') return send(200, { ok: true, adapters: registry.adapters.map(x => x.id) });
+      if (url.pathname === '/health' && req.method === 'GET') return send(200, { ok: true, mediaJobs: mediaJobStats(), adapters: registry.adapters.map(x => x.id) });
       if (url.pathname === '/api/resolve' && req.method === 'POST') {
         let size = 0; const parts = [];
         for await (const chunk of req) { size += chunk.length; if (size > 8192) fail(413, 'Request too large'); parts.push(chunk); }
@@ -48,7 +49,7 @@ export function createHandler({ secret, publicBaseUrl, allowedHosts = DEFAULT_HO
         if (typeof adapter.handleRequest !== 'function') continue;
         const handled = await adapter.handleRequest({ req, res, url, base, send, fetcher, mediaFetcher,
           effectiveAllowedHosts, maxBytes, parallelThreads, parallelChunkBytes,
-          assertPublicUrl, parallelAudio });
+          assertPublicUrl, parallelAudio, diskCache });
         if (handled) return;
       }
       if (url.pathname.startsWith('/media/') && ['GET', 'HEAD'].includes(req.method)) {
@@ -57,7 +58,7 @@ export function createHandler({ secret, publicBaseUrl, allowedHosts = DEFAULT_HO
         const source = await adapter.resolveMediaPath(url.pathname, { fetcher, signal: AbortSignal.timeout(20000) });
         if (!source || !Array.isArray(source.upstreams) || !source.upstreams.length) fail(404, 'Media not found');
         for (const candidate of source.upstreams) await assertPublicUrl(candidate, effectiveAllowedHosts);
-        return parallelAudio(req, res, source, { fetcher: mediaFetcher, allowedHosts: effectiveAllowedHosts, maxBytes,
+        return await parallelAudio(req, res, source, { fetcher: mediaFetcher, allowedHosts: effectiveAllowedHosts, maxBytes,
           threads: parallelThreads, chunkBytes: parallelChunkBytes, fallbackToStream: true,
           cache: audioCache, diskCache: adapter.id === 'bilibili' ? null : diskCache, cacheKey: url.pathname, cacheMaxFileBytes, onBytes: () => {} });
       }
