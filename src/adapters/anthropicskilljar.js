@@ -1,3 +1,4 @@
+import { runMediaJob } from '../core/media-scheduler.js';
 import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { mkdir, rename, stat, unlink, open } from 'node:fs/promises';
@@ -14,7 +15,6 @@ const LIMIT = 1000;
 const cache = createAdapterMediaStorage('anthropicskilljar', id => jobs.has(id));
 const CACHE_DIR = cache.directory;
 cache.sweep().catch(e => console.error('[Skilljar] Initial cache sweep failed:', e));
-const MAX_CONCURRENT = 2;
 const MAX_BUILD_MS = 20 * 60 * 1000;
 const MAX_SEGMENTS = 3000;
 const MAX_SEGMENT_BYTES = 8 * 1024 * 1024;
@@ -174,8 +174,7 @@ async function runFfmpeg(input, output, deadline) {
 
 async function buildFile(id) {
   if (jobs.has(id)) return jobs.get(id);
-  if (jobs.size >= MAX_CONCURRENT) fail(503, 'Skilljar conversion capacity reached; retry later');
-    const job = Promise.resolve().then(async () => {
+    const job = Promise.resolve().thenrunMediaJob(async () => {
     const reservation = await cache.reserve(Math.min(Number(process.env.DISK_CACHE_MAX_BYTES || 1024 ** 3), 256 * 1024 ** 2));
     try {
     await mkdir(CACHE_DIR, { recursive: true });

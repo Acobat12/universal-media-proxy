@@ -11,8 +11,6 @@ const AWEME = /^\d{16,22}$/;
 const VIDEO = /^v[a-zA-Z0-9_-]{10,}$/;
 const REGISTRATION_TTL = 24 * 60 * 60 * 1000;
 const RESOLVE_TIMEOUT_MS = 20_000;
-// Retry policy is centralized in parallelAudio/proxyAudio, not duplicated here.
-const MAX_CDN_THREADS_PER_VIDEO = 2;
 const MAX_REGISTRATIONS = 2000;
 const MEDIA_HOSTS = [
   'douyinvod.com', 'douyin.com', 'bytecdn.cn',
@@ -55,7 +53,8 @@ async function validateSource(source, assertPublicUrl, effectiveAllowedHosts) {
     let target;
     try { target = new URL(candidate); }
     catch { fail(502, 'Douyin returned an invalid CDN URL'); }
-    if (target.protocol !== 'https:' || !isAllowedMediaHost(target.hostname)) {
+    if (target.protocol !== 'https:' || target.username || target.password ||
+        (target.port && target.port !== '443') || !isAllowedMediaHost(target.hostname)) {
       fail(502, 'Douyin returned an untrusted CDN URL');
     }
     // Keep public-IP / DNS-rebinding checks from the proxy's security layer.
@@ -69,9 +68,8 @@ export const douyin = {
   mediaHosts: MEDIA_HOSTS,
 
   async handleRequest({
-    req, res, url, base, send, fetcher, mediaFetcher,
-    effectiveAllowedHosts, maxBytes, parallelThreads, parallelChunkBytes,
-    assertPublicUrl, parallelAudio
+    req, res, url, base, send, fetcher,
+    effectiveAllowedHosts, assertPublicUrl
   }) {
     if (url.pathname === '/api/douyin/register' && req.method === 'POST') {
       let size = 0;
@@ -136,24 +134,16 @@ export const douyin = {
       }).catch(() => {});
     }
 
-    let source = await job;
+    const source = await job;
     if (isClientGone(req, res)) return true;
 
-    // Different videos run concurrently. Limit only CDN fan-out *per video*.
-    // Do not nest adapter retries around parallelAudio's retries and stream fallback:
-    // the old nested loops could keep a single VOT request open for minutes.
-    await parallelAudio(req, res, source, {
-      fetcher: mediaFetcher,
-      allowedHosts: effectiveAllowedHosts,
-      maxBytes,
-      threads: Math.min(MAX_CDN_THREADS_PER_VIDEO, Math.max(1, Number(parallelThreads) || 1)),
-      chunkBytes: parallelChunkBytes,
-      fallbackToStream: true,
-      retries: 1,
-      // No refreshSource: playwm may redirect to the same failing CDN host.
-      // An alternative CDN must be a genuinely supplied, validated URL.
-      onBytes: () => {}
+    // Redirect directly to the validated CDN URL; no media transfer on UMP.
+    res.writeHead(302, {
+      Location: source.upstreams[0],
+      'Cache-Control': 'no-store',
+      'Content-Length': '0'
     });
+    res.end();
     return true;
   },
 
@@ -204,9 +194,12 @@ export const douyin = {
       fail(502, `Douyin playwm redirect unavailable (HTTP ${response.status})`);
     }
     const target = new URL(destination, endpoint);
-    if (target.protocol !== 'https:' || !isAllowedMediaHost(target.hostname)) {
+    if (target.protocol !== 'https:' || target.username || target.password ||
+        (target.port && target.port !== '443') || !isAllowedMediaHost(target.hostname)) {
       fail(502, 'Douyin returned an untrusted media URL');
     }
+    target.search = '';
+    target.hash = '';
     console.log('[DOUYIN CDN HOST]', target.hostname);
     return {
       site: 'douyin',

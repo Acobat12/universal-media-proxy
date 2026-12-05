@@ -1,3 +1,4 @@
+import { runMediaJob } from '../core/media-scheduler.js';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, open, rename, rm, stat } from 'node:fs/promises';
@@ -86,7 +87,9 @@ async function downloadDirect(entry, output) {
         }
       }
     }
-    await Promise.all(Array.from({ length: Math.min(32, count) }, worker));
+    const results = await Promise.allSettled(Array.from({ length: Math.min(4, count) }, worker));
+    const failure = results.find(r => r.status === 'rejected');
+    if (failure) throw failure.reason;
   } finally { await fh.close(); }
   try {
     await new Promise((resolve, reject) => {
@@ -106,10 +109,11 @@ async function serveDirect(req, res, path) {
   await mkdir(CACHE, { recursive: true, mode: 0o700 });
   const output = join(CACHE, `${createHash('sha256').update(path + '\0' + entry.sourceUrl).digest('hex')}.m4a`);
   if (!directJobs.has(output)) {
-    const job = (async () => {
+    const job = runMediaJob(async () => {
       try { if ((await stat(output)).size > 0) return; } catch {}
-      await downloadDirect(entry, output);
-    })();
+      try { await downloadDirect(entry, output); }
+      finally { await Promise.allSettled([rm(`${output}.input.mp4`, {force:true}), rm(`${output}.partial.m4a`, {force:true})]); }
+    });
     directJobs.set(output, job);
     job.finally(() => directJobs.delete(output)).catch(() => {});
   }

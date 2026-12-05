@@ -1,3 +1,5 @@
+import { runMediaJob } from '../core/media-scheduler.js';
+import { resolveCloudOriginal, downloadCloudOriginal } from '../core/cloudmail-range.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
@@ -15,7 +17,6 @@ const LIMIT = 1000;
 const cache = createAdapterMediaStorage('cloudmailru', id => jobs.has(id));
 const CACHE_DIR = cache.directory;
 cache.sweep().catch(e => console.error('[CloudMailRu] Initial cache sweep failed:', e));
-const MAX_CONCURRENT = 2;
 const MAX_BUILD_MS = 20 * 60 * 1000;
 
 function parseManifest(value) {
@@ -111,9 +112,9 @@ async function manifestFromPublicUrl(value) {
   return parsed;
 }
 
-const SEGMENT_CONCURRENCY = 8;
-const MAX_SEGMENTS = 500;
-const MAX_TOTAL_BYTES = 200 * 1048576;
+const SEGMENT_CONCURRENCY = 16;
+const MAX_SEGMENTS = 2000;
+const MAX_TOTAL_BYTES = 1024 * 1048576;
 const MAX_PLAYLIST_BYTES = 2 * 1048576;
 const MAX_SEGMENT_BYTES = 8 * 1048576;
 
@@ -157,11 +158,115 @@ function playlistEntries(text) {
     .filter(line => line && !line.startsWith('#'));
 }
 
+async function buildRangeFile(id) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(Error('Range build timeout')), MAX_BUILD_MS);
+  let reservation;
+  let input;
+  let partial;
+  let child;
+
+  try {
+    const item = registered(id);
+    if (!item.weblink) throw Error('Public weblink unavailable');
+
+    const source = await resolveCloudOriginal(item.weblink, controller.signal);
+
+    await mkdir(CACHE_DIR, { recursive: true });
+    reservation = await cache.reserve(source.size * 2);
+
+    partial = join(CACHE_DIR, `${id}.${process.pid}.${Date.now()}.partial.m4a`);
+    input = `${partial}.hls-input`;
+
+    reservation.watch(input);
+    reservation.watch(partial);
+
+    await downloadCloudOriginal(
+      source, input, controller.signal,
+      () => reservation.verify()
+    );
+
+    console.log('[CloudMailRu] Extracting audio from original');
+
+    async function convert(codec) {
+      controller.signal.throwIfAborted();
+
+      await new Promise((resolve, reject) => {
+        child = spawn('ffmpeg', [
+          '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+          '-i', input, '-map', '0:a:0', '-vn',
+          '-c:a', codec,
+          ...(codec === 'aac' ? ['-b:a', '128k'] : []),
+          '-movflags', '+faststart', '-f', 'mp4', partial
+        ], {
+          stdio: ['ignore', 'ignore', 'pipe'],
+          signal: controller.signal
+        });
+
+        reservation.track(child);
+
+        let stderr = '';
+        let spawnError;
+
+        child.stderr.on('data', b => {
+          stderr = (stderr + b.toString()).slice(-2048);
+        });
+
+        child.on('error', error => { spawnError = error; });
+
+        child.on('close', code => {
+          child = null;
+          if (spawnError) reject(spawnError);
+          else if (code === 0) resolve();
+          else reject(Error(`FFmpeg exited ${code}: ${stderr}`));
+        });
+      });
+    }
+
+    try {
+      await convert('copy');
+    } catch (error) {
+      controller.signal.throwIfAborted();
+      console.warn('[CloudMailRu] Audio copy failed, trying AAC');
+      await convert('aac');
+    }
+
+    const result = await stat(partial);
+
+    if (!result.size || result.size > source.size) {
+      throw Error('Invalid M4A output size');
+    }
+
+    await reservation.verify();
+    await rename(partial, filePath(id));
+
+    console.log(`[CloudMailRu] M4A ready: ${result.size} bytes`);
+
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    if (child) child.kill('SIGKILL');
+    if (input) await unlink(input).catch(() => {});
+    if (partial) await unlink(partial).catch(() => {});
+    reservation?.release();
+  }
+}
+
 async function buildFile(id) {
   if (await readyFile(id)) return;
   if (jobs.has(id)) return jobs.get(id);
-  if (jobs.size >= MAX_CONCURRENT) fail(503, 'Cloud Mail.ru conversion capacity reached; retry later');
-    const job = (async () => {
+    const job = runMediaJob(async () => {
+    if (await readyFile(id)) return;
+
+    if (process.env.CLOUDMAILRU_MODE === 'range' && registered(id).weblink) {
+      try {
+        await buildRangeFile(id);
+        return;
+      } catch (error) {
+        console.warn('[CloudMailRu] Range failed; falling back to HLS:', error.message);
+      }
+    }
+
     const reservation = await cache.reserve(Math.min(Number(process.env.DISK_CACHE_MAX_BYTES || 1024 ** 3), 256 * 1024 ** 2));
     try {
     await mkdir(CACHE_DIR, { recursive: true });
@@ -216,7 +321,7 @@ async function buildFile(id) {
           .map(url => fetchLimited(url, MAX_SEGMENT_BYTES, controller.signal)));
         for (const data of batch) {
           totalBytes += data.length;
-          if (totalBytes > MAX_TOTAL_BYTES) throw new Error('Cloud Mail.ru video exceeds 200 MiB');
+          if (totalBytes > MAX_TOTAL_BYTES) throw new Error('Cloud Mail.ru video exceeds 1024 MiB');
           if (ffmpeg.stdin.destroyed) throw new Error('ffmpeg input closed unexpectedly');
           if (!ffmpeg.stdin.write(data)) {
             await Promise.race([
@@ -247,7 +352,7 @@ async function buildFile(id) {
       clearTimeout(timer);
     }
     } finally { reservation.release(); }
-  })();
+  });
   jobs.set(id, job);
   try { await job; } finally { jobs.delete(id); }
 }
@@ -300,7 +405,13 @@ export const cloudmailru = {
         await unlink(filePath(id)).catch(() => {});
       }
       // Public-link registration preserves cached audio across CDN token refreshes.
-      registrations.set(id, { expires: Date.now() + TTL, manifestUrl });
+      registrations.set(id, {
+        expires: Date.now() + TTL,
+        manifestUrl,
+        weblink: data?.publicUrl
+          ? parsePublicUrl(data.publicUrl).weblink
+          : previous?.weblink
+      });
       send(200, { mediaUrl: new URL(`/media/cloudmailru/${id}/audio.m4a`, base).href });
       return true;
     }

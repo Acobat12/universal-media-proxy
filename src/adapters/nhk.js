@@ -1,3 +1,4 @@
+import { runMediaJob } from '../core/media-scheduler.js';
 import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { mkdir, rename, stat, unlink, open } from 'node:fs/promises';
@@ -16,9 +17,8 @@ const LIMIT = 1000;
 const cache = createAdapterMediaStorage('nhk', id => jobs.has(id));
 const CACHE_DIR = cache.directory;
 cache.sweep().catch(e => console.error('[NHK] Initial cache sweep failed:', e));
-const MAX_CONCURRENT = 2;
 const MAX_BUILD_MS = 20 * 60 * 1000;
-const SEGMENT_WORKERS = Math.max(1, Math.min(64, Number(process.env.NHK_SEGMENT_WORKERS) || 32));
+const SEGMENT_WORKERS = Math.max(1, Math.min(64, Number(process.env.NHK_SEGMENT_WORKERS) || 4));
 const MAX_SEGMENTS = 20000;
 const MAX_SEGMENT_BYTES = 32 * 1024 * 1024;
 const MAX_PLAYLIST_BYTES = 4 * 1024 * 1024;
@@ -237,8 +237,7 @@ async function runFfmpeg(input, output, deadline) {
 async function buildFile(id) {
   if (await readyFile(id)) return;
   if (jobs.has(id)) return jobs.get(id);
-  if (jobs.size >= MAX_CONCURRENT) fail(503, 'NHK conversion capacity reached; retry later');
-    const job = (async () => {
+    const job = runMediaJob(async () => {
     const reservation = await cache.reserve(Math.min(Number(process.env.DISK_CACHE_MAX_BYTES || 1024 ** 3), 256 * 1024 ** 2));
     try {
     await mkdir(CACHE_DIR, { recursive: true });
@@ -269,7 +268,7 @@ async function buildFile(id) {
       throw e;
     }
     } finally { reservation.release(); }
-  })();
+  });
   jobs.set(id, job);
   try { await job; } finally { jobs.delete(id); }
 }

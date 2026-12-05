@@ -1,3 +1,4 @@
+import { runMediaJob } from '../core/media-scheduler.js';
 import { spawn } from 'node:child_process';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { mkdir, rename, stat, unlink, open, rm } from 'node:fs/promises';
@@ -12,8 +13,7 @@ const CDN = 'video.deeplearning.ai';
 const MEDIA = /^\/media\/deeplearningai\/(\d{8,}-[a-f0-9]+)\/audio\.m4a$/i;
 const registrations = new Map();
 const jobs = new Map();
-const MAX_CONCURRENT = 2;
-const SEGMENT_WORKERS = Math.max(1, Math.min(64, Number(process.env.DEEPLEARNINGAI_SEGMENT_WORKERS) || 32));
+const SEGMENT_WORKERS = Math.max(1, Math.min(64, Number(process.env.DEEPLEARNINGAI_SEGMENT_WORKERS) || 4));
 const MAX_SEGMENT_BYTES = 32 * 1024 * 1024;
 const MAX_SEGMENTS = 2000;
 const MAX_BUILD_MS = 20 * 60 * 1000;
@@ -224,9 +224,9 @@ async function convert(input, dest, signal, deadline, reservation, isHls) {
 async function build(id) {
   if (jobs.has(id)) return jobs.get(id);
   if (await ready(id)) return;
-  if (jobs.size >= MAX_CONCURRENT) fail(503, 'DeepLearning.AI conversion capacity reached; retry later');
+  if (jobs.has(id)) return jobs.get(id);
   const entry = get(id);
-  const job = (async () => {
+  const job = runMediaJob(async () => {
     const reservation = await cache.reserve(MAX_FILE);
     const controller = new AbortController();
     const deadline = Date.now() + MAX_BUILD_MS;
@@ -255,7 +255,7 @@ async function build(id) {
       await Promise.allSettled([unlink(input), unlink(partial), rm(spool, { recursive: true, force: true })]);
       reservation.release();
     }
-  })();
+  });
   jobs.set(id, job);
   try { await job; } finally { jobs.delete(id); }
 }
