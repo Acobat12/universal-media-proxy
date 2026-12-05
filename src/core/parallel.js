@@ -61,13 +61,14 @@ export async function parallelAudio(req, res, source, {
   const candidates = await Promise.all(source.upstreams.slice(0, 8).map(u => validateUrl(u, allowedHosts)));
   if (!candidates.length) fail(502, 'No audio CDN');
   const headers = { 'Accept-Encoding': 'identity', ...(source.headers || {}) };
-  const download = async (start, end, total) => {
+  const download = async (start, end, total, signal) => {
     let last;
     for (let attempt = 0; attempt < Math.max(retries, candidates.length); attempt++) {
-      if (controller.signal.aborted) throw Error('Client disconnected');
+      if (signal.aborted) throw signal.reason;
       const cdn = candidates[attempt % candidates.length];
       const ctrl = new AbortController();
-      const onAbort = () => ctrl.abort(); controller.signal.addEventListener('abort', onAbort, { once: true });
+      const onAbort = () => ctrl.abort(signal.reason); signal.addEventListener('abort', onAbort, { once: true });
+      if (signal.aborted) onAbort();
       // A bounded chunk deadline, not an idle timer. Keep the transfer cancellable.
       const timer = setTimeout(() => ctrl.abort(new Error('Chunk deadline exceeded')), idleTimeoutMs);
       try {
@@ -76,12 +77,18 @@ export async function parallelAudio(req, res, source, {
         if (r.status !== 206 || cr !== `bytes ${start}-${end}/${total}`) throw Error(`Invalid CDN range: ${r.status} ${cr}`);
         const ct = r.headers.get('content-type') || '';
         if (/^(text\/|application\/json)/i.test(ct)) throw Error('Non-media CDN response');
-        const body = await new Response(r.body).arrayBuffer();
-        const data = Buffer.from(body);
+        const expected = end - start + 1;
+        const data = Buffer.allocUnsafe(expected);
+        let received = 0;
+        for await (const piece of r.body) {
+          if (received + piece.length > expected) throw Error('Oversized CDN chunk');
+          data.set(piece, received); received += piece.length;
+        }
+        if (received !== expected) throw Error('Incomplete CDN chunk');
         if (data.length !== end - start + 1) throw Error('Incomplete CDN chunk');
         return data;
       } catch (e) { last = e; if (attempt + 1 < Math.max(retries, candidates.length)) await pause(Math.min(250 * (attempt + 1), 1000)); }
-      finally { clearTimeout(timer); controller.signal.removeEventListener('abort', onAbort); ctrl.abort(); }
+      finally { clearTimeout(timer); signal.removeEventListener('abort', onAbort); ctrl.abort(); }
     }
     throw last;
   };
@@ -111,36 +118,43 @@ export async function parallelAudio(req, res, source, {
     if (total > maxBytes) fail(413, 'Media exceeds configured limit');
     const [start, end, status] = parseRequestedRange(req.headers.range, total);
     const length = end - start + 1;
-    const build = async (emit, first = start, last = end) => {
+    const build = async (emit, first = start, last = end, signal = controller.signal) => {
       // A bounded window: no more than `threads` chunks resident at once.
       for (let offset = first; offset <= last; offset += threads * chunkBytes) {
+        if (signal.aborted) throw signal.reason;
         const tasks = [];
         for (let i = 0; i < threads; i++) {
           const from = offset + i * chunkBytes;
           if (from > last) break;
-          tasks.push(download(from, Math.min(from + chunkBytes - 1, last), total));
+          tasks.push(download(from, Math.min(from + chunkBytes - 1, last), total, signal));
         }
-        const chunks = await Promise.all(tasks);
+        const results = await Promise.allSettled(tasks);
+        const failed = results.find(r => r.status === 'rejected');
+        if (failed) throw failed.reason;
+        const chunks = results.map(r => r.value);
         for (const chunk of chunks) await emit(chunk);
       }
     };
     let buffer;
     let diskLease;
-    if (cache && total <= cacheMaxFileBytes && req.method !== 'HEAD') {
+    if (!diskCache && cache && total <= cacheMaxFileBytes && req.method !== 'HEAD') {
       buffer = await cache.get(cacheKey, async () => {
         const parts = []; await build(async chunk => { parts.push(chunk); }, 0, total - 1); return Buffer.concat(parts, total);
       });
     }
-    if (diskCache && req.method !== 'HEAD') {
+    if (diskCache && total <= diskCache.maxFileBytes && req.method !== 'HEAD') {
       diskLease = await diskCache.acquire(cacheKey, total, async path => {
-        const file = createWriteStream(path, { flags: 'wx', mode: 0o600 });
+        const signal = AbortSignal.timeout(300000);
+        const file = createWriteStream(path, { flags: 'wx', mode: 0o600, signal });
+        const done = finished(file);
+        done.catch(() => {});
         try {
           await build(async chunk => {
-            if (!file.write(chunk)) await once(file, 'drain');
-          }, 0, total - 1);
+            if (!file.write(chunk)) await once(file, 'drain', { signal });
+          }, 0, total - 1, signal);
           file.end();
-          await finished(file);
-        } catch (err) { file.destroy(); throw err; }
+          await done;
+        } catch (err) { file.destroy(); await done.catch(() => {}); throw err; }
       });
     }
     res.statusCode = status;

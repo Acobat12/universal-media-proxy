@@ -1,3 +1,4 @@
+import { runMediaJob } from './media-scheduler.js';
 // Public storage contract for current and future media adapters.
 // Registration/state files must NOT be placed under this root.
 import { mkdir, readdir, stat, rm, statfs, rename } from 'node:fs/promises';
@@ -275,6 +276,7 @@ export function createDiskCache({ directory = join(resolve(process.env.DISK_CACH
   let used = 0;
   let reserved = 0;
   let ready;
+  let admission = Promise.resolve();
   async function init() {
     await mkdir(directory, { recursive: true, mode: 0o700 });
     // Files are ephemeral: after restart no in-memory index can reference them.
@@ -304,7 +306,14 @@ export function createDiskCache({ directory = join(resolve(process.env.DISK_CACH
     if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize > maxFileBytes || expectedSize > maxBytes) throw Error('File exceeds disk cache limit');
     await ensure();
     await sweep();
-    let e = entries.get(key);
+    let e;
+    const previous = admission;
+    let unlock;
+    admission = new Promise(resolve => { unlock = resolve; });
+    await previous;
+    try {
+    e = entries.get(key);
+    if (e && e.size !== expectedSize) throw Error('Cached media size changed');
     if (!e) {
       // One shared reservation pool for all participating adapters.
       if (await cacheDiskUsage(dirname(directory)) + reserved + expectedSize > maxBytes) throw Error('Disk cache capacity exhausted');
@@ -318,7 +327,7 @@ export function createDiskCache({ directory = join(resolve(process.env.DISK_CACH
       entries.set(key, e);
       e.pending = (async () => {
         try {
-          await writer(temp);
+          await runMediaJob(() => writer(temp));
           if ((await stat(temp)).size !== expectedSize) throw Error('Incomplete cached audio');
           await rename(temp, path);
           e.pending = null;
@@ -340,10 +349,11 @@ export function createDiskCache({ directory = join(resolve(process.env.DISK_CACH
     }
     // Reserve the file while waiting so the sweep cannot remove it before reading.
     e.refs++;
+    } finally { unlock(); }
     try { if (e.pending) await e.pending; }
     catch (err) { e.refs--; throw err; }
     e.accessed = Date.now();
     return { path: e.path, release: async () => { e.refs--; if (e.expires <= Date.now()) await remove(e); } };
   }
-  return { acquire, sweep, stats: () => ({ entries: entries.size, bytes: used, reservedBytes: reserved }), close: () => clearInterval(timer), directory };
+  return { acquire, sweep, maxFileBytes, stats: () => ({ entries: entries.size, bytes: used, reservedBytes: reserved }), close: () => clearInterval(timer), directory };
 }
