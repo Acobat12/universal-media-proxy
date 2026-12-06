@@ -1,15 +1,16 @@
 import { runMediaJob } from '../core/media-scheduler.js';
-import { resolveCloudOriginal, downloadCloudOriginal } from '../core/cloudmail-range.js';
+import { resolveCloudOriginal, downloadCloudOriginal, createSharedCloudDownload } from '../core/cloudmail-range.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { pipeline } from 'node:stream/promises';
 import { createReadStream } from 'node:fs';
-import { mkdir, rename, stat, unlink } from 'node:fs/promises';
+import { mkdir, rename, stat, unlink, open, mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fail } from '../core/errors.js';
 import { createAdapterMediaStorage } from '../core/universal-media-storage.js';
 import { signedProxyMediaUrlFromEnvelope } from '../core/vot-protobuf.js';
 
-const MEDIA = /^\/media\/cloudmailru\/([A-Za-z0-9_-]{4,256})\/audio\.m4a$/;
+const MEDIA = /^\/media\/cloudmailru\/([A-Za-z0-9_-]{4,256})\/(audio\.m4a|video\.mp4)$/;
 const registrations = new Map();
 const jobs = new Map();
 const TTL = 24 * 60 * 60 * 1000;
@@ -233,7 +234,7 @@ async function buildRangeFile(id) {
 
     const result = await stat(partial);
 
-    if (!result.size || result.size > source.size) {
+    if (!result.isFile() || !result.size) {
       throw Error('Invalid M4A output size');
     }
 
@@ -258,7 +259,7 @@ async function buildFile(id) {
     const job = runMediaJob(async () => {
     if (await readyFile(id)) return;
 
-    if (process.env.CLOUDMAILRU_MODE === 'range' && registered(id).weblink) {
+    if (['range', 'redirect'].includes(process.env.CLOUDMAILRU_MODE) && registered(id).weblink) {
       try {
         await buildRangeFile(id);
         return;
@@ -357,6 +358,142 @@ async function buildFile(id) {
   try { await job; } finally { jobs.delete(id); }
 }
 
+// Shared temporary disk cache; bounded lifetime and session count.
+const shared = new Map();
+const SHARED_LIMIT = 5;
+const SHARED_IDLE = 3 * 60 * 1000;
+async function acquireShared(id,item) {
+  let entry=shared.get(id);
+  if(entry?.closing) throw Error("Shared session closing; retry");
+  if(entry && (entry.source.size!==item.source.size || entry.source.etag!==item.source.etag || entry.weblink!==item.weblink)) throw Error('Source changed while shared session active');
+  if(!entry){
+    if([...shared.values()].filter(e => !e.completed && !e.failed).length >= SHARED_LIMIT)
+  throw Error('Shared download capacity reached');
+    entry={source:item.source,weblink:item.weblink,users:0,controller:new AbortController()};
+    shared.set(id,entry);
+    const e=entry;
+    e.ready=(async()=>{
+      await mkdir(CACHE_DIR,{recursive:true});
+      e.reservation=await cache.reserve(e.source.size);
+      e.dir=await mkdtemp(join(CACHE_DIR,'.cloud-shared-'));
+      const path=join(e.dir,'original.partial');
+      e.reservation.watch(path);
+      e.file=await open(path,'wx+',0o600);
+      e.download=createSharedCloudDownload(e.source,e.weblink,e.file,e.controller.signal,()=>e.reservation.verify());
+      console.log(`[CloudMailRu] Shared download started: ${id}`);
+      e.download.done.then(() => {
+  e.completed = true;
+  console.log(`[CloudMailRu] Shared complete: ${id}`);
+}, err => {
+  e.failed = true;
+  console.warn(`[CloudMailRu] Shared failed: ${id}: ${err.message}`);
+});
+    })();
+  }
+  clearTimeout(entry.timer);entry.users++;
+  try{await entry.ready;if(entry.failed)throw Error('Shared download failed');return entry;}
+  catch(err){releaseShared(id,entry,true);throw err;}
+}
+function releaseShared(id,e,immediate=false){
+  if(--e.users>0)return;
+  clearTimeout(e.timer);
+  e.timer=setTimeout(async()=>{
+    if(e.users)return;
+    e.closing=true;e.controller.abort();
+    try{await e.ready.catch(()=>{});await e.download?.done.catch(()=>{});await e.file?.close();if(e.dir)await rm(e.dir,{recursive:true,force:true});}
+    catch(err){console.warn('[CloudMailRu] Shared cleanup:',err.message);}
+    finally{e.reservation?.release();if(shared.get(id)===e)shared.delete(id);}
+  },immediate||e.failed?0:SHARED_IDLE);e.timer.unref();
+}
+async function prewarm(id,item){
+  let e;try{e=await acquireShared(id,item);const until=Date.now()+8000;
+    while(Date.now()<until && !e.failed && e.download.prefix<Math.min(4194304,item.source.size))await new Promise(r=>setTimeout(r,100));
+    console.log(`[CloudMailRu] Shared prefetch: ${id}, ${e.download.prefix} bytes`);
+    return e.download.prefix>=Math.min(4194304,item.source.size);
+  }catch(err){console.warn('[CloudMailRu] Shared prefetch:',err.message);return false;}finally{if(e)releaseShared(id,e);}
+}
+
+// Stream original bytes, never mix original and remuxed byte ranges.
+async function streamOriginal(req, res, item, id) {
+  const controller = new AbortController();
+  const abort = () => { if (!res.writableFinished) controller.abort(new Error('Client disconnected')); };
+  res.once('close', abort);
+  const deadline = setTimeout(() => controller.abort(new Error('Stream timeout')), MAX_BUILD_MS);
+  deadline.unref();
+  let session, received = 0;
+  try {
+    if (!item.weblink) throw Error('Public weblink unavailable; register public URL again');
+    const source = item.source;
+    if (!source) throw Error('Original metadata unavailable; register again');
+    const { size, etag } = source;
+    const headers = {
+      'Content-Type': 'video/mp4',
+      'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff'
+    };
+    const httpEtag = etag && (/^(?:W\/)?"[^"\r\n]*"$/.test(etag) ? etag : /^[A-Za-z0-9_-]+$/.test(etag) ? `"${etag}"` : undefined);
+    if (httpEtag) headers.ETag = httpEtag;
+    let start = 0, end = size - 1, status = 200;
+    const range = req.method === 'HEAD' ? undefined : req.headers.range;
+    const ifRange = req.headers['if-range'];
+    if (range && (!ifRange || (etag && !etag.startsWith('W/') && ifRange === httpEtag))) {
+      const m = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (m && (m[1] || m[2])) {
+        if (!m[1]) {
+          const suffix = Number(m[2]);
+          start = Number.isSafeInteger(suffix) && suffix > 0 ? Math.max(0, size - suffix) : -1;
+        } else {
+          start = Number(m[1]);
+          if (m[2]) end = Number(m[2]);
+        }
+      } else start = -1;
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= size || end < start) {
+        res.writeHead(416, { ...headers, 'Content-Range': `bytes */${size}`, 'Content-Length': 0 });
+        res.end(); return;
+      }
+      end = Math.min(end, size - 1);
+      status = 206;
+    }
+    const length = end - start + 1;
+    headers['Content-Length'] = length;
+    if (status === 206) headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+    if (req.method === 'HEAD') {
+      console.log(`[CloudMailRu] Stream HEAD: ${id}, ${size} bytes`);
+      res.writeHead(status, headers); res.end(); return;
+    }
+    console.log(`[CloudMailRu] Stream GET: ${id}, ${start}-${end}/${size}`);
+    session = await acquireShared(id,item);
+    console.log(`[CloudMailRu] Shared reader: ${id}, readers=${session.users}, cached=${session.download.downloaded}`);
+    const blocks = session.download.read(start,end,controller.signal);
+    try {
+      const first = await blocks.next();
+      if (first.done) throw Error('Empty CDN stream');
+      res.writeHead(status, headers);
+      await pipeline(async function* () {
+        received += first.value.length;
+        yield first.value;
+        for await (const chunk of blocks) {
+          received += chunk.length;
+          yield chunk;
+        }
+        if (received !== length) throw Error('Incomplete CDN stream');
+      }, res, { signal: controller.signal });
+    } finally { await blocks.return(); }
+    console.log(`[CloudMailRu] Stream complete: ${id}, ${received} bytes`);
+  } catch (error) {
+    console.warn(`[CloudMailRu] Stream failed: ${id}: ${error.message}; ${received} bytes yielded; abort=${controller.signal.reason?.message || "none"}`);
+    if (!res.destroyed) {
+      if (!res.headersSent) { res.writeHead(502, { 'Content-Type': 'text/plain' }); res.end('Cloud Mail.ru stream failed'); }
+      else res.destroy(error);
+    }
+  } finally {
+    clearTimeout(deadline);
+    if (session) releaseShared(id,session);
+    res.removeListener('close', abort);
+    controller.abort();
+  }
+}
+
 export const cloudmailru = {
   id: 'cloudmailru',
   mediaHosts: ['cloud.mail.ru'],
@@ -412,13 +549,41 @@ export const cloudmailru = {
           ? parsePublicUrl(data.publicUrl).weblink
           : previous?.weblink
       });
-      send(200, { mediaUrl: new URL(`/media/cloudmailru/${id}/audio.m4a`, base).href });
+      const item = registered(id);
+      const originalMode = process.env.CLOUDMAILRU_MODE === 'stream' && !!item.weblink;
+      if (originalMode) {
+        item.source = await resolveCloudOriginal(item.weblink, AbortSignal.timeout(35000));
+        if (!item.source.isMp4) fail(415, 'Original is not an MP4 container');
+      }
+      const prefetchReady = process.env.CLOUDMAILRU_MODE === 'stream' && item.weblink && data?.prewarm === true
+        ? await prewarm(id, item) : false;
+      send(200, { mediaUrl: new URL(`/media/cloudmailru/${id}/${originalMode ? "video.mp4" : "audio.m4a"}`, base).href, prefetchReady });
       return true;
     }
     const match = MEDIA.exec(url.pathname);
     if (!match || !['GET', 'HEAD'].includes(req.method)) return false;
     const id = match[1];
-    registered(id);
+    const item = registered(id);
+    if (match[2] === 'video.mp4') {
+      if (process.env.CLOUDMAILRU_MODE !== 'stream') fail(404, 'Original stream unavailable');
+      await streamOriginal(req, res, item, id);
+      return true;
+    }
+    if (process.env.CLOUDMAILRU_MODE === 'redirect' && item.weblink) {
+      try {
+        const source = await resolveCloudOriginal(item.weblink, AbortSignal.timeout(35000));
+        console.log(`[CloudMailRu] Direct 307: ${id} -> ${new URL(source.url).hostname}`);
+        res.writeHead(307, {
+          Location: source.url,
+          'Cache-Control': 'no-store',
+          'Content-Length': '0'
+        });
+        res.end();
+        return true;
+      } catch (error) {
+        console.warn('[CloudMailRu] Redirect resolution failed; falling back to Range/HLS:', error.message);
+      }
+    }
     cache.retain(id);
     try {
       await buildFile(id);
